@@ -1,0 +1,21 @@
+; 门控 stub  fileVA 0x1949C8
+    movw       r3, #0xefe0
+    movt       r3, #0x405
+    ldr        r3, [r3]
+    cmp        r3, #2
+    bne        #0x1949da
+    b.w        #0x1948d8
+    ldr        r4, [r7, #0x14]
+    ldrb       r3, [r4]
+    b.w        #0xa3122a
+    movs       r0, r4
+
+; 缓存跳板  fileVA 0x1949E4
+    push       {r0, r1, r2, r3, lr}
+    movw       r3, #0xefe0
+    movt       r3, #0x405
+    str        r1, [r3]
+    pop.w      {r0, r1, r2, r3, lr}
+    push       {r4, r5, r6, r7, lr}
+    mov        r5, r1
+    b.w        #0x6c7af8

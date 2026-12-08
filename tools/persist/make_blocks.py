@@ -4,9 +4,12 @@
 补丁，其余是 Sony 的原始代码，分发它们等于分发 Sony 二进制。所以你在自己机器上生成。
 
 用法：
+    # 单钩子模式：一个钩子 + 240 字节载荷，产出两个块
     python tools/persist/make_blocks.py --so backup/<时间戳>/usr_lib_libObj.so --hook 63f7579b
     python tools/persist/make_blocks.py --so <原厂.so> --hook 63f7579b --payload docs/patches/payload.bin
-    python tools/persist/make_blocks.py --so <原厂.so> --hook 63f7579b --outdir work/blocks
+
+    # 差异块模式：给一份已经打好的完整 .so，自动找出所有变化的块（钩子可以有多个）
+    python tools/persist/make_blocks.py --so <原厂.so> --patched work/libObj.gated.so
 
 产物：
     blkA.bin     1 KB，钩点所在块（文件偏移 0xA31000）
@@ -46,6 +49,16 @@ SHA_PATCHED = {
     0x07: "d80aa1e00b84f5f719eb5e427bf760a06b81b6401a7550edada355d8f2d4a960",
 }
 
+# 差异块模式下用来报出「这个 SHA 是什么版本」
+SHA_PATCHED_META = {
+    "soundId 0x04 载荷（第一版，机械快门也响）":
+        "d45ca8d7821b7a771555faab179ec268316d75acb4cb1a0ee8bae70453730e6a",
+    "soundId 0x07 载荷（机械快门也响）":
+        "d80aa1e00b84f5f719eb5e427bf760a06b81b6401a7550edada355d8f2d4a960",
+    "soundId 0x07 + 电子快门门控（当前版本）":
+        "f6cba4466653b409150270c7c3accb444c3eb3493111157e7c9ba3ba4b7cc4aa",
+}
+
 # 原厂块 MD5（用来校验拿到的 .so 是不是同一个构建）
 MD5_BLOCK_A = "dec50e33dee037f0567ac23fc992f625"
 MD5_BLOCK_B = "931b4cbea18416ce22442b5dca5263ce"
@@ -59,6 +72,105 @@ def sha256(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def run_patched(args) -> int:
+    """差异块模式：原厂 .so + 已打好的完整 .so → 所有变化的 1 KB 块。"""
+    if not args.so.exists():
+        print(f"找不到 {args.so}")
+        return 2
+    if not args.patched.exists():
+        print(f"找不到 {args.patched}")
+        return 2
+
+    orig = args.so.read_bytes()
+    new = args.patched.read_bytes()
+    print(f"原厂 .so   {len(orig):,} 字节")
+    print(f"补丁 .so   {len(new):,} 字节")
+    if len(orig) != len(new):
+        print(f"长度不同：{len(orig)} vs {len(new)}")
+        print("  本项目所有补丁都是原地改写，长度必须一致。")
+        return 1
+
+    if sha256(orig) != SHA_FACTORY:
+        print(f"  ⚠ 原厂文件 SHA256 = {sha256(orig)[:24]}…")
+        print("    不是记录的原厂值，地址和块哈希都可能不适用。")
+        return 1
+    print("  原厂 SHA256 ✓")
+
+    diff = [i for i, (a, b) in enumerate(zip(orig, new)) if a != b]
+    if not diff:
+        print("两个文件完全相同，没有可写的块")
+        return 1
+    print(f"  差异字节 {len(diff)}，范围 0x{min(diff):06X}..0x{max(diff):06X}")
+
+    blocks = sorted({i - i % BLK_SIZE for i in diff})
+    print(f"  涉及 {len(blocks)} 个 1 KB 块")
+
+    # 已知原厂块哈希：能核对的就核对
+    known_orig = {
+        BLK_A: MD5_BLOCK_A,
+        BLK_B: MD5_BLOCK_B,
+    }
+
+    outdir = args.outdir or (ROOT / "work" / "blocks")
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    meta_blocks = []
+    for blk in blocks:
+        o = orig[blk:blk + BLK_SIZE]
+        n = new[blk:blk + BLK_SIZE]
+        n_diff = sum(1 for x, y in zip(o, n) if x != y)
+        want = known_orig.get(blk)
+        if want:
+            ok = md5(o) == want
+            print(f"  0x{blk:06X}  原厂 md5 {md5(o)}  {'✓' if ok else '✗ 与记录不符'}"
+                  f"   差异 {n_diff} 字节")
+            if not ok:
+                print("    块哈希与记录不符，停下来。先用 sigscan 重新定位。")
+                return 1
+        else:
+            print(f"  0x{blk:06X}  原厂 md5 {md5(o)}  （无记录，跳过核对）"
+                  f"   差异 {n_diff} 字节")
+
+        name = f"blk_{blk:06X}.bin"
+        (outdir / name).write_bytes(n)
+        (outdir / f"blk_{blk:06X}_orig.bin").write_bytes(o)
+        meta_blocks.append({
+            "file": name,
+            "file_offset": f"0x{blk:X}",
+            "file_offset_dec": blk,
+            "dd_block_index": blk // BLK_SIZE,
+            "orig_md5": md5(o),
+            "new_md5": md5(n),
+            "diff_bytes": n_diff,
+        })
+
+    out_sha = sha256(new)
+    meta = {
+        "mode": "diff",
+        "source_so": str(args.so),
+        "patched_so": str(args.patched),
+        "source_sha256": SHA_FACTORY,
+        "out_sha256": out_sha,
+        "bytes_changed": len(diff),
+        "blocks": meta_blocks,
+    }
+    (outdir / "blocks.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print()
+    print(f"改后整文件 SHA256 {out_sha}")
+    known_out = [k for k, v in SHA_PATCHED_META.items() if v == out_sha]
+    print(f"  {'与记录一致：' + known_out[0] if known_out
+           else '（未记录的 SHA，确认后可加进 SHA_PATCHED）'}")
+    print()
+    print(f"输出到 {outdir}")
+    for b in meta_blocks:
+        print(f"  {b['file']}  1,024 B  md5 {b['new_md5']}   写到文件偏移 {b['file_offset']}")
+    print()
+    print("写入顺序见 docs/教程/06-持久化到闪存.md")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -67,6 +179,8 @@ def main() -> int:
     ap.add_argument("--payload", type=pathlib.Path,
                     default=ROOT / "docs" / "patches" / "payload.bin",
                     help="载荷二进制，默认 docs/patches/payload.bin")
+    ap.add_argument("--patched", type=pathlib.Path, default=None,
+                    help="已经打好的完整 .so。给了就走差异块模式，忽略 --payload/--hook")
     ap.add_argument("--hook", default=None,
                     help="钩子 4 字节，十六进制，如 63f7579b。不给则从原厂 .so 里保留原值（不推荐）")
     ap.add_argument("--outdir", type=pathlib.Path, default=None,
@@ -74,6 +188,9 @@ def main() -> int:
     ap.add_argument("--skip-sha-check", action="store_true",
                     help="跳过整文件 SHA 校验（只用于别的 soundId）")
     args = ap.parse_args()
+
+    if args.patched:
+        return run_patched(args)
 
     if not args.so.exists():
         print(f"找不到 {args.so}")

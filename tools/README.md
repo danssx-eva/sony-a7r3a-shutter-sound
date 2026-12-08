@@ -59,13 +59,14 @@ python examples/convert_audio.py --decode my.bin --wav-out check.wav
 
 | 脚本 | 用途 |
 |---|---|
-| `persist/make_blocks.py` | 从原厂 `.so` 生成两个 1 KB 闪存块，校验整文件 SHA 与块 MD5 |
+| `persist/make_blocks.py` | 生成 1 KB 闪存块。默认单钩子两块的模式；给 `--patched <已打好的.so>` 则自动找出所有变化的块（门控版是三块），并校验整文件 SHA 与块 MD5 |
 
 ## 构建载荷
 
 | 脚本 | 用途 |
 |---|---|
 | `build_payload/build_burst_only.py` | 连拍发声载荷构建器（本项目实际用的） |
+| `build_payload/build_gated_silent.py` | 加门控：只在电子快门响（两个钩子、三个块） |
 | `build_payload/make_sound.py` | 音效编解码与处理链 |
 | `build_payload/selfcheck_burst.py` | 用 Unicorn 仿真自检载荷，不需要相机 |
 | `build_payload/build_msglog_payload.py` | 消息日志载荷，用于观察 CP 收包 |

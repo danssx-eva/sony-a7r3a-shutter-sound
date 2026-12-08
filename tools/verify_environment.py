@@ -61,12 +61,25 @@ RECORDED = {
         "d45ca8d7821b7a771555faab179ec268316d75acb4cb1a0ee8bae70453730e6a":
             "soundId 0x04 FORCUSLOCK 载荷（第一版）",
         "d80aa1e00b84f5f719eb5e427bf760a06b81b6401a7550edada355d8f2d4a960":
-            "soundId 0x07 CAUTION 载荷（当前版本，自定义咔嚓声）",
+            "soundId 0x07 CAUTION 载荷（无门控，机械快门也响）",
+        "f6cba4466653b409150270c7c3accb444c3eb3493111157e7c9ba3ba4b7cc4aa":
+            "soundId 0x07 + 电子快门门控（当前版本）",
     },
     # CP 收包循环钩点（fileVA 0xA31226）：原厂 4 字节 / 本项目补丁后的 4 字节
     "cp_hook_va": 0xA31226,
     "cp_hook_orig": "7c 69 23 78",
-    "cp_hook_patched": "63 f7 57 9b",
+    # 无门控版直接 b.w 到载荷；门控版 b.w 到门控 stub
+    "cp_hook_patched": {
+        "63 f7 57 9b": "无门控（机械快门也响）",
+        "63 f7 cf 9b": "门控版（先查快门类型）",
+    },
+    "cp_hook_gated": "63 f7 cf 9b",
+    # 快门类型写入钩点（fileVA 0x6C7AF4，pvt_SetSilentShutterMode 入口）
+    "set_hook_va": 0x6C7AF4,
+    "set_hook_orig": "f0 b5 0d 46",
+    "set_hook_patched": "cc f6 76 b7",
+    # 门控缓存：libosal_uipc.so .bss 尾，0=未初始化 1=机械 2=电子
+    "gate_cache_va": 0x0405EFE0,
     # 单拍钩点（fileVA 0x3C039E）
     "single_hook_va": 0x3C039E,
     "single_hook_orig": "f8 b5 10 20",
@@ -225,6 +238,14 @@ def camera_checks(args: argparse.Namespace, rep: Report) -> bool:
                 state["single_hook"] = cam.read_mem(base + RECORDED["single_hook_va"], 4)
             except Exception as exc:
                 state["single_hook_err"] = str(exc)
+            try:
+                state["set_hook"] = cam.read_mem(base + RECORDED["set_hook_va"], 4)
+            except Exception as exc:
+                state["set_hook_err"] = str(exc)
+            try:
+                state["gate_cache"] = cam.read_mem(RECORDED["gate_cache_va"], 4)
+            except Exception as exc:
+                state["gate_cache_err"] = str(exc)
 
         # ---- 音频信号属性表（结构指纹，比地址更抗版本差异）----
         base_c = state.get("caution_base")
@@ -298,13 +319,37 @@ def camera_checks(args: argparse.Namespace, rep: Report) -> bool:
     else:
         got = " ".join(f"{b:02x}" for b in cp_hook)
         if got == RECORDED["cp_hook_orig"]:
-            rep.add("cp_recv", "CP 收包循环钩点", "ok",
-                    f"原厂 {got.replace(' ', '')}（与记录一致）")
-        elif got == RECORDED["cp_hook_patched"]:
-            rep.add("cp_recv", "CP 收包循环钩点", "ok",
-                    f"已是本项目补丁 {got.replace(' ', '')}")
+            rep.add("cp_recv", "钩点", "ok",
+                    f"CP 钩点原厂 {got.replace(' ', '')}（与记录一致）")
+        elif got in RECORDED["cp_hook_patched"]:
+            desc = RECORDED["cp_hook_patched"][got]
+            detail = f"CP 钩点已是本项目补丁 {got.replace(' ', '')}（{desc}）"
+            bad = False
+            if got == RECORDED["cp_hook_gated"]:
+                sh = state.get("set_hook")
+                if sh is None:
+                    bad = True
+                    detail += f"；但读不到 Set 钩子（{state.get('set_hook_err', '?')}）"
+                else:
+                    shs = " ".join(f"{b:02x}" for b in sh)
+                    if shs != RECORDED["set_hook_patched"]:
+                        bad = True
+                        detail += (f"；Set 钩子读到 {shs.replace(' ', '')}，"
+                                   f"应为 {RECORDED['set_hook_patched'].replace(' ', '')}")
+                    else:
+                        detail += "；Set 钩子一致"
+                cache = state.get("gate_cache")
+                if cache is None:
+                    detail += f"；读不到门控缓存（{state.get('gate_cache_err', '?')}）"
+                else:
+                    v = int.from_bytes(cache, "little")
+                    where = {0: "未初始化，切换一次静音拍摄开关后才会响",
+                             1: "机械快门 → 不响",
+                             2: "电子快门 → 响"}.get(v, "未知值")
+                    detail += f"；门控缓存 {v}（{where}）"
+            rep.add("cp_recv", "钩点", "mismatch" if bad else "ok", detail)
         else:
-            rep.add("cp_recv", "CP 收包循环钩点", "mismatch",
+            rep.add("cp_recv", "钩点", "mismatch",
                     f"读到 {got.replace(' ', '')}，与记录的 "
                     f"{RECORDED['cp_hook_orig'].replace(' ', '')} 不同 → 地址不适用")
 
@@ -313,7 +358,7 @@ def camera_checks(args: argparse.Namespace, rep: Report) -> bool:
         sha_orig = sha == RECORDED["libobj_sha_orig"]
         sha_patched = sha in RECORDED["libobj_sha_patched"]
         hook_orig = got == RECORDED["cp_hook_orig"]
-        hook_patched = got == RECORDED["cp_hook_patched"]
+        hook_patched = got in RECORDED["cp_hook_patched"]
         if (sha_orig and hook_patched) or (sha_patched and hook_orig):
             rep.add("state", "整体状态", "mismatch",
                     "磁盘 SHA 是" + ("原厂" if sha_orig else "补丁")
@@ -458,7 +503,8 @@ def main() -> int:
         print("检查项：")
         print("  link         相机连接（找 im.elf 的 pid 与 /proc/<pid>/maps）")
         print("  libobj       libObj.so 的 SHA256 是否等于记录值（原厂/已补丁）")
-        print("  cp_recv      CP 收包循环钩点(fileVA 0xA31226) 的 4 字节是否与记录一致")
+        print("  cp_recv      钩点(fileVA 0xA31226) 的 4 字节；门控版还会核对")
+        print("               Set 钩子(0x6C7AF4) 和门控缓存(0x0405EFE0)")
         print("  audio_node   「音频信号」属性表的结构指纹（propId 序列 + procId 0xA8）")
         print("  sound_file   相机上的 Caution.bin 首块是否符合音效格式")
         print("  sound_format 本地 .bin 文件是否符合音效格式（需 --file）")
@@ -499,7 +545,7 @@ def main() -> int:
 
     # 只显示被请求的项
     wanted_titles = {
-        "link": "相机连接", "libobj": "libObj.so 指纹", "cp_recv": "CP 收包循环钩点",
+        "link": "相机连接", "libobj": "libObj.so 指纹", "cp_recv": "钩点与门控",
         "audio_node": "音频信号属性表", "sound_file": "音效文件格式",
         "sound_format": "音效文件格式", "backup": "Backup 属性",
     }

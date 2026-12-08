@@ -8,6 +8,9 @@
 |---|---|---|
 | `payload.bin` | 240 B | 载荷机器码，soundId = 0x07 CAUTION |
 | `payload.asm.txt` | 3,956 B | 载荷的反汇编清单（带地址和机器码），用来核对 |
+| `gate-stub.bin` | 26 B | 门控 stub：读缓存，等于 2 才放行到载荷 |
+| `cache-hook.bin` | 24 B | 缓存跳板：把快门类型入参写进缓存 |
+| `gate.asm.txt` | 568 B | 上面两段的反汇编清单 |
 
 **载荷的源码不在这个文件里。** `payload.asm.txt` 是构建工具的输出，是给你核对用的。
 真正的源码是 `tools/build_payload/build_burst_only.py` 里的 `build_code()` 函数——
@@ -25,11 +28,22 @@ payload.bin  md5     1b70e883be75fef791267d07bce40ece
 ```
 位置    libObj.so fileVA 0xA31226（运行期基址 + 0xA31226）
 原字节  7c 69 23 78
-补丁    63 f7 57 9b        b.w 到载荷
+补丁    63 f7 57 9b        b.w 到载荷            （无门控版）
+        63 f7 cf 9b        b.w 到门控 stub        （门控版）
 ```
 
 `63 f7 57 9b` 是 `b.w 0x05F5E8D8` 的 Thumb-2 编码，用 keystone 从 `b.w <载荷地址>` 汇编得到。
 原字节是两条 16 位指令 `ldr r4,[r7,#0x14]` 和 `ldrb r3,[r4]`，载荷执行完会重放它们。
+
+门控版还有第二个钩子：
+
+```
+位置    libObj.so fileVA 0x6C7AF4（pvt_SetSilentShutterMode 入口）
+原字节  f0 b5 0d 46        push {r4,r5,r6,r7,lr} + mov r5,r1
+补丁    cc f6 76 b7        b.w 到缓存跳板
+```
+
+原来两条 16 位指令是函数序言，跳板执行完会重放它们再跳回 `0x6C7AF8`。
 
 ## 没有提供的东西
 
@@ -53,6 +67,9 @@ python tools/sigscan.py scan --file my_libObj.so --pattern "7c 69 23 78 ?? ??"
 
 # 3. 构建载荷（可改 soundId）
 python tools/build_payload/build_burst_only.py --nid 0x1001 --sound 0x07
+
+# 3b. 要"只在电子快门响"，构建门控版（两个钩子、三个块）
+python tools/build_payload/build_gated_silent.py --so <原厂.so>
 
 # 4. 内存注入测试
 python tools/inject/inject_generic.py --so <生成的.so> \
